@@ -105,11 +105,12 @@ def _post(path: str, body: bytes, content_type: str, timeout: int):
     last = None
     for ip in attempts:
         conn = http.client.HTTPSConnection(HOST, 443, timeout=timeout)
-        if ip:  # 指定 IP 連線，但 TLS 仍用網域名做 SNI／憑證驗證
-            ctx = ssl.create_default_context()
-            sock = socket.create_connection((ip, 443), timeout)
-            conn.sock = ctx.wrap_socket(sock, server_hostname=HOST)
         try:
+            # 建 IPv6 連線要放在 try 裡：IPv6 網路不通（WinError 10051）時才會退到 IPv4
+            if ip:  # 指定 IP 連線，但 TLS 仍用網域名做 SNI／憑證驗證
+                ctx = ssl.create_default_context()
+                sock = socket.create_connection((ip, 443), timeout)
+                conn.sock = ctx.wrap_socket(sock, server_hostname=HOST)
             conn.request("POST", path, body=body, headers={"Content-Type": content_type})
             resp = conn.getresponse()
             raw = resp.read()
