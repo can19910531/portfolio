@@ -74,6 +74,8 @@ elif hasattr(sys.stdout, "reconfigure"):  # 有 console 時預設可能是系統
 LOCKFILE = HERE / ".brief.lock"
 LOCK_STALE_HOURS = 3   # 超過這時數的 lock 視為殘留（上次跑到一半當掉）
 AI_TIMEOUT = 900       # 單次 AI 呼叫上限（秒）
+AI_TRIES = 3           # AI 呼叫失敗最多試幾次（偶發無訊息退出／網路抖動）
+AI_RETRY_WAIT = 30     # 重試前等幾秒（第 2 次等 30 秒、第 3 次等 60 秒）
 DRAW_TIMEOUT = 900     # charts.py 上限（秒）
 
 WEEKDAY_ZH = "一二三四五六日"
@@ -325,26 +327,38 @@ def run_ai(prompt: str, what: str) -> str | None:
     tok = "".join(load_env().get("CLAUDE_CODE_OAUTH_TOKEN", "").split())
     if tok:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = tok
-    try:
-        p = subprocess.run(
-            cmd, cwd=str(HERE), stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=AI_TIMEOUT, env=env)
-    except FileNotFoundError:
-        log(f"X 找不到 AI CLI「{ai['cli']}」——請確認已安裝，或改 config.yaml 的 ai.cli")
-        _auth_failed = True
-        return None
-    except subprocess.TimeoutExpired:
-        log(f"X {what}逾時（>{AI_TIMEOUT}s）")
-        return None
-    if p.returncode != 0:
-        err = (p.stderr or "") + (p.stdout or "")
-        log(f"X {what}失敗（exit {p.returncode}）：{err[-400:]}")
+    # 偶發失敗自動重試：CLI 偶爾會無訊息退出（實測 exit 129、零輸出）或卡住逾時，
+    # 等一下再試通常就好；登入失效這種重試也沒用的直接停
+    timeouts = 0
+    for attempt in range(1, AI_TRIES + 1):
+        try:
+            p = subprocess.run(
+                cmd, cwd=str(HERE), stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=AI_TIMEOUT, env=env)
+        except FileNotFoundError:
+            log(f"X 找不到 AI CLI「{ai['cli']}」——請確認已安裝，或改 config.yaml 的 ai.cli")
+            _auth_failed = True
+            return None
+        except subprocess.TimeoutExpired:
+            timeouts += 1
+            log(f"X {what}逾時（>{AI_TIMEOUT}s，第 {attempt}/{AI_TRIES} 次）")
+            if timeouts >= 2:            # 連卡兩次就放棄，不要拖太久才發晨報
+                return None
+            continue
+        if p.returncode == 0 and (p.stdout or "").strip():
+            if attempt > 1:
+                log(f"OK {what}第 {attempt} 次才成功（前面失敗已自動重試）")
+            return p.stdout.strip()
+        err = ((p.stderr or "") + (p.stdout or "")).strip() or "（沒有任何輸出）"
+        log(f"X {what}失敗（exit {p.returncode}，第 {attempt}/{AI_TRIES} 次）：{err[-400:]}")
         if any(k in err.lower() for k in ("authenticate", "oauth", "unauthorized",
                                           "401", "not logged in")):
             _auth_failed = True
-        return None
-    return (p.stdout or "").strip()
+            return None
+        if attempt < AI_TRIES:
+            time.sleep(AI_RETRY_WAIT * attempt)
+    return None
 
 
 def _bullets(text: str) -> list[str]:
