@@ -71,11 +71,15 @@ elif hasattr(sys.stdout, "reconfigure"):  # 有 console 時預設可能是系統
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+# 子程序輸出一律 UTF-8（Windows 預設 cp950，失敗訊息進 log 會變亂碼）
+os.environ["PYTHONIOENCODING"] = "utf-8"
+
 LOCKFILE = HERE / ".brief.lock"
 LOCK_STALE_HOURS = 3   # 超過這時數的 lock 視為殘留（上次跑到一半當掉）
 AI_TIMEOUT = 900       # 單次 AI 呼叫上限（秒）
 AI_TRIES = 3           # AI 呼叫失敗最多試幾次（偶發無訊息退出／網路抖動）
 AI_RETRY_WAIT = 30     # 重試前等幾秒（第 2 次等 30 秒、第 3 次等 60 秒）
+NOTES_MIN = 3          # 市場重點少於幾條就再找一次（還是不夠就照登並註明）
 DRAW_TIMEOUT = 900     # charts.py 上限（秒）
 
 WEEKDAY_ZH = "一二三四五六日"
@@ -258,7 +262,8 @@ DIRECTION_GUARD = """
 """
 
 
-def build_ai_prompt(day: str, weekday: int) -> str:
+def build_ai_prompt(day: str, weekday: int, retry_from: int | None = None) -> str:
+    """retry_from：上一次只找到幾條；有給就放寬時間、要求多找"""
     holiday = weekday >= 5  # 週末休市
     market = str(CFG["market"]).lower()
     scope_map = {
@@ -276,6 +281,9 @@ def build_ai_prompt(day: str, weekday: int) -> str:
                  "大家在討論什麼）——這是使用者最想看的\n"
                  "- 影響今天開盤的 1~2 個關鍵變數\n"
                  "- 只取 24 小時內的新聞")
+    if retry_from is not None:
+        scope += (f"\n- 上一次只找到 {retry_from} 條，太少。這次請多換幾組關鍵字、允許的來源都找過，"
+                  "新聞放寬到 5 天內（較舊的要在句子裡寫明日期）；仍然不准湊數或引用清單外的來源")
 
     facts = market_facts()
     facts_block = (
@@ -370,12 +378,28 @@ def fetch_market_notes(day: str, weekday: int) -> str | None:
     text = run_ai(build_ai_prompt(day, weekday), "市場重點")
     if text is None:
         return None
-    bullets = _bullets(text)
-    if len(bullets) < 3:
-        log(f"X 回傳內容不像 bullet 清單（{len(bullets)} 條），棄用。原文前200字：{text[:200]}")
-        return None
-    log(f"OK 市場重點 {len(bullets)} 條")
-    return "\n".join(bullets)
+    best = _bullets(text)
+    if len(best) < NOTES_MIN:
+        # 踩過的坑：假日新聞少，AI 照規則「寧缺勿假」只給 2 條，卻被當成壞輸出整段丟掉
+        log(f"! 市場重點只有 {len(best)} 條，放寬條件再找一次。原文前200字：{text[:200]}")
+        again = run_ai(build_ai_prompt(day, weekday, retry_from=len(best)), "市場重點（重找）")
+        # 條數少的時候要挑嚴一點：只收有附來源連結的，免得把「抱歉找不到」之類的話登出去
+        best = max((_sourced(best), _sourced(_bullets(again or ""))), key=len)
+        if not best:
+            log("X 重找後仍沒有附來源的重點，棄用")
+            return None
+    log(f"OK 市場重點 {len(best)} 條")
+    return "\n".join(best)
+
+
+def _sourced(bullets: list[str]) -> list[str]:
+    return [b for b in bullets if "](http" in b]
+
+
+def thin_note(notes: str | None) -> str:
+    """條數太少時要講明白，使用者才知道不是漏抓"""
+    n = len(_bullets(notes or ""))
+    return f"（今天可靠來源的新聞較少，只有 {n} 條）" if 0 < n < NOTES_MIN else ""
 
 
 # 第 3 層防護：查核 pass。生成與查核**分成兩次獨立呼叫**——同一次生成裡叫它
@@ -420,8 +444,8 @@ def verify_notes(notes: str) -> str:
         log("! 查核沒跑成，改用未查核的原稿")
         return notes
     fixed = _bullets(out)
-    # 查核可以刪掉來源違規的條目，所以不跟原稿比條數；但少於 3 條就沒有簡報價值了
-    if len(fixed) < 3:
+    # 查核可以刪掉來源違規的條目，所以不要求條數一樣；但一口氣少掉一大半，多半是查核自己出錯
+    if len(fixed) < min(NOTES_MIN, (len(original) + 1) // 2):
         log(f"! 查核後只剩 {len(fixed)} 條（原 {len(original)} 條），太少，改用原稿")
         return notes
     changed = sum(1 for a, b in zip(original, fixed) if a.strip() != b.strip())
@@ -480,6 +504,8 @@ def build_brief(day: str, weekday: int, notes: str | None, health: str,
     # 查核標記過的條目要講清楚意思，否則使用者只會看到一個莫名的 ⚠️
     hint = ("\n_（標 ⚠️ 者為查核時無法從來源證實，請點連結自行確認）_"
             if notes and "⚠️" in notes else "")
+    if thin_note(notes):
+        hint += f"\n_{thin_note(notes)}_"
     return "\n".join([
         title, "",
         section,
@@ -604,7 +630,8 @@ def main() -> int:
     if not acquire_lock(a.force):
         return 1
     try:
-        log(f"===== 晨報開始 {day}（週{WEEKDAY_ZH[weekday]}）=====")
+        # 測試（--no-push）用不同字樣：--auto 靠「晨報開始」判斷今天跑過沒，測試不能害當天的晨報被跳過
+        log(f"===== {'晨報測試' if a.no_push else '晨報開始'} {day}（週{WEEKDAY_ZH[weekday]}）=====")
         ok_charts = run_charts(day)
         health = load_health(day)
 

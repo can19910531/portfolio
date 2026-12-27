@@ -55,6 +55,17 @@ TPEX_DAY = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes
 MONEYDJ_HOLD = "https://www.moneydj.com/ETF/X/Basic/Basic0007B.xdjhtm?etfid={}.TW"
 
 
+def adj_factor(adj_close: pd.Series, listed: str, ref_close: float) -> float:
+    """列入價在「現在的還原股價」裡縮成幾倍（期間沒除息＝1）。
+    停損與參考價乘上它再比，才不會把除息誤判成跌破停損"""
+    s = adj_close[adj_close.index <= pd.Timestamp(listed)].dropna()
+    if s.empty or not ref_close:
+        return 1.0
+    f = float(s.iloc[-1]) / float(ref_close)
+    # 差不到 0.2% 是四捨五入；大於 1 或小於一半不像除息，多半是資料怪怪的 → 不調整
+    return f if 0.5 < f < 0.998 else 1.0
+
+
 def log(msg: str):
     print(msg, flush=True)
 
@@ -296,23 +307,25 @@ def main() -> int:
         xn = EXIT_MA.get(r["section"], EXIT_MA["主"])
         xm = exit_ma.get(r["section"], exit_ma["主"])
         after = ind["C"].index[ind["C"].index > pd.Timestamp(r["listed"])]
+        f = adj_factor(ind["C"][c], r["listed"], r["ref_close"])
+        stop_px, ref_px = r["stop"] * f, r["ref_close"] * f
         hit = None
         for t in after:
-            if L.at[t, c] <= r["stop"]:
-                hit = (t, f"觸及停損 {fmt_px(r['stop'])}")
+            if L.at[t, c] <= stop_px:
+                hit = (t, f"觸及停損 {fmt_px(stop_px)}")
                 break
             if ind["C"].at[t, c] < xm.at[t, c]:
                 hit = (t, f"週收跌破 {xn} 週線（{fmt_px(xm.at[t, c])}）")
                 break
         now = C.get(c, np.nan)
-        chg = now / r["ref_close"] - 1 if pd.notna(now) else np.nan
+        chg = now / ref_px - 1 if pd.notna(now) else np.nan
         tag = f"{c} {r['name']}（{r['listed'][5:]} 列入，參考價 {fmt_px(r['ref_close'])}）"
         if hit:
             track.loc[idx, ["status", "closed", "note"]] = ["已出場", hit[0].strftime("%Y-%m-%d"), hit[1]]
             track_lines.append(f"- ⚠️ **{tag}：{hit[1]} → 出場提醒**（列入至今 {chg:+.1%}）")
         else:
             track_lines.append(f"- {tag}：目前 {chg:+.1%}，續抱觀察"
-                               f"（停損 {fmt_px(r['stop'])}／{xn} 週線 {fmt_px(xm.iloc[-1][c])}）")
+                               f"（停損 {fmt_px(stop_px)}／{xn} 週線 {fmt_px(xm.iloc[-1][c])}）")
 
     listed = wk.strftime("%Y-%m-%d")
     new_rows = [{"listed": listed, "code": c, "name": names.get(c, c), "section": sec,
